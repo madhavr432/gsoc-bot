@@ -1,0 +1,16 @@
+langchain
+psycopg[binary]
+psycopg
+dotenv
+fastembed
+httpx
+streamlit
+langchain 
+langchain-openrouter
+langchain-google-genai
+langchain-anthropic
+langchain-groq
+langchain-community
+langgraph
+pgvector
+pathlib
