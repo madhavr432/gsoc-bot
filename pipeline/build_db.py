@@ -6,6 +6,7 @@ import json
 from urllib.parse import urlparse
 from pathlib import Path
 import re
+from fastembed import TextEmbedding
 DB_URL = os.getenv("DATABASE_URL")
 if not DB_URL:
     raise RuntimeError("DATABASE_URL not set")
@@ -91,7 +92,7 @@ def clean_tags(items):
 
 def extract_repos(org, curated_entry):
     urls = []
-    hosting_type = "other"
+    hosting = "other"
     github_org = None
     repos = {}
     for r in (curated_entry or {}).get("repositories",[]):
@@ -106,7 +107,157 @@ def extract_repos(org, curated_entry):
         for p in y.get("projects",[]):
             if p.get("code_url"):
                 urls.append(p["code_url"])
+    for u in urls:
+        parsed = urlparse(u)
+        host = parsed.netloc.lower()
+        if "gist.github.com" in host:
+            continue
+        if host in ("github.com", "www.github.com"):
+            hosting = "github"
+            parts = [p for p in parsed.path.strip("/").split("/") if p]
+            if not parts or parts[0].lower() in ("topics", "explore", "search", "orgs"):
+                continue
+            if len(parts) >= 1 and github_org is None:
+                github_org = parts[0]
+            if len(parts)>=2:
+                owner = parts[0]
+                repo = parts[1].removesuffix(".git")
+                fname =f"{owner}/{repo}"
+                canonical_url = f"https://github.com/{owner}/{repo}"
+                repos.setdefault(fname.lower(), (fname, canonical_url))
+    if hosting != "github":
+        for i in (curated_entry or {}).get("repositories", []):
+            if (i.get("host") or "").lower() == "gitlab" or "gitlab" in (i.get("url") or "").lower():
+                hosting = "gitlab"
+            if i.get("url"):
+                label = i.get("label") or i["url"]
+                repos.setdefault(i["url"].lower(), (label, i["url"]))
+    return hosting, github_org, list(repos.values())
+
+def build_org_text(org):
+    titles = []
+    name = org.get("name", "")
+    category = org.get("category", "")
+    desc = org.get("description", "")
+    techs = ", ".join(clean_tags(org.get("technologies")))
+    topics = ", ".join(clean_tags(org.get("topics")))
+    for y in sorted(org.get("years",{}).keys(), reverse=True):
+        for p in org["years"][y].get("projects", []):
+            titles.append(p["title"])
+            if len(titles)==6:
+                break
+        if len(titles) >= 6: 
+            break
+    return (
+    f"{name}. Category: {category}. "
+    f"Technologies: {techs}. Topics: {topics}. "
+    f"Description: {desc}. "
+    f"Recent projects: {'; '.join(titles)}"
+    )          
+orgs = json.loads((root / "data" / "organizations.json").read_text(encoding="utf-8"))
+curated = json.loads((root / "data" / "curated-repositories.json").read_text(encoding="utf-8"))
+
+texts = [build_org_text(o) for o in orgs]
+embed_model = TextEmbedding("BAAI/bge-small-en-v1.5")
+embeddings = list(embed_model.embed(texts))
 
 with psycopg.connect(DB_URL) as conn:
-    cursor =conn.execute("SELECT 1")
+    conn.execute("SET statement_timeout = 0;")
     init_schema(conn)
+    with conn.cursor() as cur:
+        cur.execute("TRUNCATE organizations RESTART IDENTITY CASCADE;")
+        seen_slugs = set()
+
+        for org, vec in zip(orgs, embeddings):
+            base_slug = make_slug(org["name"])
+            slug = base_slug
+            n = 2
+            while slug in seen_slugs:
+                slug = f"{base_slug}-{n}"
+                n+=1
+            seen_slugs.add(slug)
+            techs = clean_tags(org.get("technologies"))
+            topics = clean_tags(org.get("topics"))
+            years_dict = org.get("years", {})
+            year_ints = [int(y) for y in years_dict.keys()]
+            years_count = len(year_ints)
+            total_projects = sum(yd.get("num_projects", len(yd.get("projects", []))) for yd in years_dict.values()) 
+            first_year = min(year_ints) if year_ints else None
+            last_year = max(year_ints) if year_ints else None
+            hosting_type, github_org, repos = extract_repos(org, curated.get(org["name"]))
+            vec_str = "[" + ",".join(f"{float(x):.6f}" for x in vec) + "]"
+            cur.execute(
+                """
+                INSERT INTO organizations (
+                    slug, name, description, category, website_url, image_url,
+                    technologies, topics, years_count, total_projects,
+                    first_year, last_year, hosting_type, github_org, embedding
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s::vector
+                )
+                RETURNING id;
+                """,
+                (
+                    slug,
+                    org["name"],
+                    org.get("description"),
+                    org.get("category"),
+                    org.get("url"),
+                    org.get("image_url"),
+                    techs,
+                    topics,
+                    years_count,
+                    total_projects,
+                    first_year,
+                    last_year,
+                    hosting_type,
+                    github_org,
+                    vec_str,
+                ),
+            )
+            org_id = cur.fetchone()[0]
+
+            year_rows = []
+            project_rows = []
+            for y_str, yd in years_dict.items():
+                y_int = int(y_str)
+                y_count = yd.get("num_projects", len(yd.get("projects", [])))
+                year_rows.append((org_id, y_int, y_count))
+                for p in yd.get("projects", []):
+                    project_rows.append(
+                        (
+                            org_id,
+                            y_int,
+                            p["title"],
+                            p.get("short_description"),
+                            p.get("code_url"),
+                        )
+                    )
+
+            if year_rows:
+                cur.executemany(
+                    "INSERT INTO org_years (org_id, year, projects_count) VALUES (%s, %s, %s);",
+                    year_rows,
+                )
+            if project_rows:
+                cur.executemany(
+                    """
+                    INSERT INTO projects (org_id, year, title, short_description, code_url)
+                    VALUES (%s, %s, %s, %s, %s);
+                    """,
+                    project_rows,
+                )
+            if repos:
+                cur.executemany(
+                    """
+                    INSERT INTO repositories (org_id, full_name, url)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (org_id, full_name) DO NOTHING;
+                    """,
+                    [(org_id, full_name, url) for full_name, url in repos],
+                )
+    conn.commit()
+print(f"Loaded {len(orgs)} organizations!")

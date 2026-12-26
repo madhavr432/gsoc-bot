@@ -14,3 +14,8 @@ langchain-community
 langgraph
 pgvector
 pathlib
+json
+urllib.parse
+pathlib
+re
+fastembed
