@@ -3,6 +3,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from core.db import get_org_details
 from core.llm_router import PROVIDERS, run_chat_turn
 
 app = FastAPI()
@@ -26,7 +27,7 @@ class ChatResponse(BaseModel):
 
 allowed_origins = [
     o.strip()
-    for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+    for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
     if o.strip()
 ]
 
@@ -46,6 +47,14 @@ def health():
 @app.get("/providers")
 def providers():
     return PROVIDERS
+
+
+@app.get("/orgs/{org_id}")
+def org_details(org_id: int):
+    details = get_org_details(org_id)
+    if not details:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    return details
 
 
 @app.post("/chat", response_model=ChatResponse)
